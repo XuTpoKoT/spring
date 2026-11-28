@@ -41,6 +41,16 @@ public class BookingTxService {
     }
 
     @Transactional
+    public void changeRoom(Long bookingId, Long roomId) {
+        Booking booking = get(bookingId);
+        if (booking.getStatus() != BookingStatus.PENDING) {
+            throw ApiException.conflict("Only PENDING booking can change room, current status: "
+                    + booking.getStatus());
+        }
+        booking.setRoomId(roomId);
+    }
+
+    @Transactional
     public void markCancelled(Long bookingId) {
         Booking booking = get(bookingId);
         if (booking.getStatus() != BookingStatus.CANCELLED) {

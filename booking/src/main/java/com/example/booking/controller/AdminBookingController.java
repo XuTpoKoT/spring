@@ -3,7 +3,9 @@ package com.example.booking.controller;
 import java.net.URI;
 
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -22,6 +24,7 @@ import lombok.RequiredArgsConstructor;
 
 @RestController
 @RequiredArgsConstructor
+@PreAuthorize("hasRole('ADMIN')")
 public class AdminBookingController {
 
     private final BookingService bookingService;
@@ -30,17 +33,17 @@ public class AdminBookingController {
     public ResponseEntity<BookingDto> create(
             @Valid @RequestBody AdminBookingCreateRequestDto request,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
-            @RequestHeader(value = "X-Request-Id", required = false) String requestId) {
+            @RequestHeader("X-Request-Id") String requestId) {
         BookingDto created = bookingService.createForUser(request, authorization, requestId);
         return ResponseEntity.created(URI.create("/booking/" + created.getId())).body(created);
     }
 
     @DeleteMapping("/admin/bookings/{id}")
-    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    @ResponseStatus(HttpStatus.NO_CONTENT)
     public void cancel(
             @PathVariable Long id,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
-            @RequestHeader(value = "X-Request-Id", required = false) String requestId) {
+            @RequestHeader("X-Request-Id") String requestId) {
         bookingService.cancel(id, CurrentUser.id(), true, authorization, requestId);
     }
 }

@@ -215,9 +215,14 @@ TOKEN=$(curl -s -X POST http://localhost:8081/auth \
   -d '{"username":"user","password":"user"}' \
   | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
 
-curl -s http://localhost:8081/bookings \
+curl -s "http://localhost:8081/bookings?page=0&size=20" \
   -H "Authorization: Bearer $TOKEN"
 ```
+
+`GET /bookings` возвращает страницу: `content`, `page`, `size`, `totalElements`, `totalPages`.
+
+Для `POST /bookings`, `POST /admin/bookings` и `DELETE`-запросов обязателен заголовок `X-Request-Id`.
+Повторная отмена уже отменённого бронирования идемпотентна и возвращает `204`.
 
 Получить бронирование по id:
 

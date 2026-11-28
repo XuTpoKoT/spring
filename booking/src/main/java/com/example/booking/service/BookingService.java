@@ -5,6 +5,11 @@ import java.util.List;
 import java.util.Optional;
 
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -17,6 +22,7 @@ import com.example.booking.mapper.BookingMapper;
 import com.example.booking.model.AdminBookingCreateRequestDto;
 import com.example.booking.model.BookingCreateRequestDto;
 import com.example.booking.model.BookingDto;
+import com.example.booking.model.BookingPageDto;
 import com.example.booking.repository.BookingRepository;
 import com.example.booking.repository.UserRepository;
 
@@ -27,6 +33,8 @@ import lombok.extern.slf4j.Slf4j;
 @Service
 @RequiredArgsConstructor
 public class BookingService {
+
+    private static final int MAX_PAGE_SIZE = 100;
 
     private final BookingRepository bookings;
     private final UserRepository users;
@@ -43,22 +51,25 @@ public class BookingService {
             Booking booking = existing.get();
             if (booking.getStatus() == BookingStatus.PENDING) {
                 log.info("Resuming PENDING booking {} for requestId={}", booking.getId(), requestId);
-                return confirmOrCompensate(booking, authorization, requestId);
+                return confirmWithFallback(booking, List.of(booking.getRoomId()), authorization, requestId);
             }
             return bookingMapper.toDto(booking);
         }
 
-        Long roomId;
+        List<Long> roomIds;
         if (Boolean.TRUE.equals(request.getAutoSelect())) {
-            roomId = hotelClient.recommendRoom(authorization, correlation(requestId, null, "recommend"));
+            roomIds = hotelClient.recommendRooms(authorization,
+                    request.getStartDate(), request.getEndDate(),
+                    correlation(requestId, null, "recommend"));
         } else {
             if (request.getRoomId() == null) {
                 throw ApiException.badRequest("roomId is required when autoSelect is false");
             }
-            roomId = request.getRoomId();
+            roomIds = List.of(request.getRoomId());
         }
 
-        return doCreate(userId, roomId, request.getStartDate(), request.getEndDate(), authorization, requestId);
+        return doCreate(userId, roomIds, request.getStartDate(), request.getEndDate(),
+                authorization, requestId);
     }
 
     public BookingDto createForUser(AdminBookingCreateRequestDto request,
@@ -78,10 +89,24 @@ public class BookingService {
     }
 
     @Transactional(readOnly = true)
-    public List<BookingDto> listForUser(Long userId) {
-        return bookings.findByUserIdOrderByCreatedAtDesc(userId).stream()
-                .map(bookingMapper::toDto)
-                .toList();
+    public BookingPageDto listForUser(Long userId, int page, int size) {
+        if (page < 0) {
+            throw ApiException.badRequest("page must be greater than or equal to 0");
+        }
+        if (size < 1 || size > MAX_PAGE_SIZE) {
+            throw ApiException.badRequest("size must be between 1 and " + MAX_PAGE_SIZE);
+        }
+
+        Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
+        Page<Booking> result = bookings.findByUserId(userId, pageable);
+
+        return new BookingPageDto(
+                result.getContent().stream().map(bookingMapper::toDto).toList(),
+                result.getNumber(),
+                result.getSize(),
+                result.getTotalElements(),
+                result.getTotalPages()
+        );
     }
 
     @Transactional(readOnly = true)
@@ -106,7 +131,9 @@ public class BookingService {
         }
 
         if (booking.getStatus() == BookingStatus.CANCELLED) {
-            throw ApiException.conflict("Booking is already cancelled");
+            log.info("Booking {} is already CANCELLED, idempotent no-op (requestId={})",
+                    bookingId, requestId);
+            return;
         }
 
         Long roomId = booking.getRoomId();
@@ -121,17 +148,19 @@ public class BookingService {
         }
     }
 
-    private BookingDto doCreate(Long userId, Long roomId, LocalDate startDate, LocalDate endDate,
-                                String authorization, String requestId) {
+    private BookingDto doCreate(Long userId, List<Long> roomIds, LocalDate startDate,
+                                LocalDate endDate, String authorization, String requestId) {
         Booking pending;
         try {
-            pending = bookingTxService.createPending(userId, roomId, startDate, endDate, requestId);
+            pending = bookingTxService.createPending(
+                    userId, roomIds.getFirst(), startDate, endDate, requestId);
         } catch (DataIntegrityViolationException ex) {
             Optional<Booking> existing = findExisting(requestId);
             if (existing.isPresent()) {
                 Booking booking = existing.get();
                 if (booking.getStatus() == BookingStatus.PENDING) {
-                    return confirmOrCompensate(booking, authorization, requestId);
+                    return confirmWithFallback(booking, List.of(booking.getRoomId()),
+                            authorization, requestId);
                 }
                 return bookingMapper.toDto(booking);
             }
@@ -139,43 +168,69 @@ public class BookingService {
         }
 
         log.info("Booking {} created in PENDING (userId={}, roomId={}, requestId={})",
-                pending.getId(), userId, roomId, requestId);
+                pending.getId(), userId, pending.getRoomId(), requestId);
 
-        return confirmOrCompensate(pending, authorization, requestId);
+        return confirmWithFallback(pending, roomIds, authorization, requestId);
     }
 
-    private BookingDto confirmOrCompensate(Booking pending, String authorization, String requestId) {
+    private BookingDto confirmWithFallback(Booking pending, List<Long> roomIds,
+                                           String authorization, String requestId) {
         Long bookingId = pending.getId();
-        Long roomId = pending.getRoomId();
         LocalDate startDate = pending.getStartDate();
         LocalDate endDate = pending.getEndDate();
+        Long currentRoomId = pending.getRoomId();
 
-        try {
-            hotelClient.confirmAvailability(authorization, roomId, bookingId, startDate, endDate,
-                    correlation(requestId, bookingId, "confirm"));
-            bookingTxService.markConfirmed(bookingId);
-            log.info("Booking {} moved to CONFIRMED (requestId={})", bookingId, requestId);
-        } catch (RuntimeException ex) {
-            log.warn("Booking {} availability confirmation failed: {}", bookingId, ex.getMessage());
-            bookingTxService.markCancelled(bookingId);
-            log.info("Booking {} moved to CANCELLED after failed confirmation (requestId={})",
-                    bookingId, requestId);
+        for (int attempt = 0; attempt < roomIds.size(); attempt++) {
+            Long roomId = roomIds.get(attempt);
+
+            if (!roomId.equals(currentRoomId)) {
+                bookingTxService.changeRoom(bookingId, roomId);
+                currentRoomId = roomId;
+                log.info("Booking {} switched to fallback room {} (requestId={})",
+                        bookingId, roomId, requestId);
+            }
 
             try {
-                hotelClient.releaseRoom(authorization, roomId, bookingId,
-                        correlation(requestId, bookingId, "release"));
-            } catch (RuntimeException releaseEx) {
-                log.error("Booking {} compensation release failed: {}",
-                        bookingId, releaseEx.getMessage(), releaseEx);
+                hotelClient.confirmAvailability(authorization, roomId, bookingId,
+                        startDate, endDate,
+                        correlation(requestId, bookingId, "confirm-" + (attempt + 1)));
+                bookingTxService.markConfirmed(bookingId);
+                log.info("Booking {} moved to CONFIRMED (roomId={}, requestId={})",
+                        bookingId, roomId, requestId);
+                return bookingMapper.toDto(bookingTxService.get(bookingId));
+            } catch (ApiException ex) {
+                if (ex.getStatus() == HttpStatus.CONFLICT && attempt < roomIds.size() - 1) {
+                    log.info("Room {} is unavailable for booking {}, trying next recommended room",
+                            roomId, bookingId);
+                    continue;
+                }
+                compensate(bookingId, currentRoomId, authorization, requestId);
+                throw ex;
+            } catch (RuntimeException ex) {
+                compensate(bookingId, currentRoomId, authorization, requestId);
+                if (ex instanceof ApiException apiException) {
+                    throw apiException;
+                }
+                throw ApiException.serviceUnavailable("Failed to confirm booking availability");
             }
-
-            if (ex instanceof ApiException apiException) {
-                throw apiException;
-            }
-            throw ApiException.serviceUnavailable("Failed to confirm booking availability");
         }
 
-        return bookingMapper.toDto(bookingTxService.get(bookingId));
+        compensate(bookingId, currentRoomId, authorization, requestId);
+        throw ApiException.conflict("No available room for the requested period");
+    }
+
+    private void compensate(Long bookingId, Long roomId, String authorization, String requestId) {
+        bookingTxService.markCancelled(bookingId);
+        log.info("Booking {} moved to CANCELLED after failed confirmation (requestId={})",
+                bookingId, requestId);
+
+        try {
+            hotelClient.releaseRoom(authorization, roomId, bookingId,
+                    correlation(requestId, bookingId, "release"));
+        } catch (RuntimeException releaseEx) {
+            log.error("Booking {} compensation release failed: {}",
+                    bookingId, releaseEx.getMessage(), releaseEx);
+        }
     }
 
     private Optional<Booking> findExisting(String requestId) {
@@ -195,16 +250,20 @@ public class BookingService {
     }
 
     private String correlation(String requestId, Long bookingId, String stage) {
-        String base;
+        String prefix;
         if (requestId != null && !requestId.isBlank()) {
-            base = requestId;
+            prefix = requestId;
         } else if (bookingId != null) {
-            base = "booking-" + bookingId;
+            prefix = "booking-" + bookingId;
         } else {
-            base = "request";
+            prefix = "request";
         }
 
-        String value = base + ":" + stage;
-        return value.length() <= 64 ? value : value.substring(0, 64);
+        String suffix = ":" + stage;
+        int maxPrefixLength = Math.max(0, 64 - suffix.length());
+        if (prefix.length() > maxPrefixLength) {
+            prefix = prefix.substring(0, maxPrefixLength);
+        }
+        return prefix + suffix;
     }
 }

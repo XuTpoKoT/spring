@@ -153,16 +153,34 @@ paths:
       tags: [Bookings]
       operationId: listUserBookings
       summary: История бронирований пользователя
-      description: Возвращает бронирования текущего пользователя.
+      description: Возвращает бронирования текущего пользователя с пагинацией.
+      parameters:
+        - name: page
+          in: query
+          required: false
+          description: Номер страницы, начиная с 0
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            default: 0
+        - name: size
+          in: query
+          required: false
+          description: Размер страницы
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 100
+            default: 20
       responses:
         '200':
-          description: Список бронирований
+          description: Страница бронирований
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Booking'
+                $ref: '#/components/schemas/BookingPage'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -255,12 +273,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        '409':
-          description: Бронирование уже отменено
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -328,12 +340,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        '409':
-          description: Бронирование уже отменено
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -348,7 +354,7 @@ components:
     RequestId:
       name: X-Request-Id
       in: header
-      required: false
+      required: true
       description: |
         Корреляционный идентификатор запроса. Повторный запрос с тем же
         значением не создаёт новое бронирование, а возвращает ранее созданное.
@@ -357,6 +363,31 @@ components:
         maxLength: 64
 
   schemas:
+    BookingPage:
+      type: object
+      required: [content, page, size, totalElements, totalPages]
+      properties:
+        content:
+          type: array
+          items:
+            $ref: '#/components/schemas/Booking'
+        page:
+          type: integer
+          format: int32
+          example: 0
+        size:
+          type: integer
+          format: int32
+          example: 20
+        totalElements:
+          type: integer
+          format: int64
+          example: 3
+        totalPages:
+          type: integer
+          format: int32
+          example: 1
+
     Booking:
       type: object
       required: [id, userId, roomId, startDate, endDate, status, createdAt]

@@ -2,6 +2,7 @@ package com.example.booking.client;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Objects;
 
 import org.springframework.stereotype.Component;
 
@@ -16,16 +17,24 @@ import lombok.extern.slf4j.Slf4j;
 @RequiredArgsConstructor
 public class FeignHotelAvailabilityClient implements HotelAvailabilityClient {
 
-    private final HotelsFeignClient hotelsFeignClient;
+    private final HotelsGateway hotelsGateway;
 
     @Override
-    public Long recommendRoom(String authorization, String requestId) {
+    public List<Long> recommendRooms(String authorization, LocalDate startDate, LocalDate endDate,
+                                     String requestId) {
         try {
-            List<HotelRoom> rooms = hotelsFeignClient.recommendRooms(authorization, requestId);
+            List<HotelRoom> rooms = hotelsGateway.recommend(authorization, requestId, startDate, endDate);
             if (rooms == null || rooms.isEmpty()) {
                 throw ApiException.conflict("No available room for the requested period");
             }
-            return rooms.getFirst().id();
+            List<Long> roomIds = rooms.stream()
+                    .map(HotelRoom::id)
+                    .filter(Objects::nonNull)
+                    .toList();
+            if (roomIds.isEmpty()) {
+                throw ApiException.conflict("No available room for the requested period");
+            }
+            return roomIds;
         } catch (FeignException ex) {
             throw mapError("recommend-room", ex);
         }
@@ -35,8 +44,7 @@ public class FeignHotelAvailabilityClient implements HotelAvailabilityClient {
     public void confirmAvailability(String authorization, Long roomId, Long bookingId,
                                     LocalDate startDate, LocalDate endDate, String requestId) {
         try {
-            hotelsFeignClient.confirmAvailability(roomId, authorization, requestId,
-                    new AvailabilityRequest(bookingId, startDate, endDate));
+            hotelsGateway.confirm(authorization, roomId, bookingId, startDate, endDate, requestId);
         } catch (FeignException ex) {
             throw mapError("confirm-availability", ex);
         }
@@ -45,8 +53,7 @@ public class FeignHotelAvailabilityClient implements HotelAvailabilityClient {
     @Override
     public void releaseRoom(String authorization, Long roomId, Long bookingId, String requestId) {
         try {
-            hotelsFeignClient.releaseRoom(roomId, authorization, requestId,
-                    new ReleaseRequest(bookingId));
+            hotelsGateway.release(authorization, roomId, bookingId, requestId);
         } catch (FeignException ex) {
             throw mapError("release-room", ex);
         }
